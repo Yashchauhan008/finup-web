@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, ApiError, type SyncPayload, type User } from './lib/api';
+import { areaPath, barsPath, dailyExpenses, dailyIncome, monthExpense, monthIncome } from './lib/charts';
 import {
+  ACCOUNT_GRADIENTS,
   accName,
   activeAccounts,
   catName,
@@ -32,46 +34,13 @@ import {
   setSession,
   setTables,
 } from './lib/storage';
+import { applyTheme, getThemeMode, setThemeMode, type ThemeMode } from './lib/theme';
 import './index.css';
 
+type Tab = 'home' | 'activity' | 'accounts' | 'settings';
 type AuthMode = 'login' | 'signup';
-type Tab = 'home' | 'activity' | 'accounts' | 'more';
-type TxnFilter = 'all' | 'expense' | 'income';
-type ThemeMode = 'light' | 'dark' | 'system';
 
-const THEME_KEY = 'finup.theme';
-
-function resolveTheme(mode: ThemeMode): 'light' | 'dark' {
-  if (mode === 'system') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  }
-  return mode;
-}
-
-function useTheme() {
-  const [mode, setMode] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem(THEME_KEY) as ThemeMode | null;
-    return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system';
-  });
-  const applied = resolveTheme(mode);
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', applied);
-    localStorage.setItem(THEME_KEY, mode);
-  }, [mode, applied]);
-
-  useEffect(() => {
-    if (mode !== 'system') return;
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = () => document.documentElement.setAttribute('data-theme', resolveTheme('system'));
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, [mode]);
-
-  return { mode, setMode, applied };
-}
-
-function AuthScreen({ onAuthed }: { onAuthed: (user: User) => void }) {
+function AuthScreen({ onAuthed }: { onAuthed: (u: User) => void }) {
   const [mode, setMode] = useState<AuthMode>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -102,19 +71,21 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: User) => void }) {
 
   return (
     <div className="auth-wrap">
-      <div className="auth-card stack">
-        <div className="brand-row">
-          <div className="logo" />
+      <div className="card auth-card stack">
+        <div className="row">
+          <div className="side-logo" style={{ margin: 0 }}>F</div>
           <div>
-            <h1>FinUp</h1>
-            <p>Same data as your phone</p>
+            <h1 style={{ margin: 0, fontFamily: 'Fraunces, Georgia, serif' }}>FinUp</h1>
+            <p className="muted" style={{ margin: 0 }}>
+              Same money on phone & web
+            </p>
           </div>
         </div>
-        <div className="seg">
-          <button type="button" className={mode === 'login' ? 'on' : ''} onClick={() => setMode('login')}>
+        <div className="tabs">
+          <button type="button" className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>
             Log in
           </button>
-          <button type="button" className={mode === 'signup' ? 'on' : ''} onClick={() => setMode('signup')}>
+          <button type="button" className={mode === 'signup' ? 'active' : ''} onClick={() => setMode('signup')}>
             Sign up
           </button>
         </div>
@@ -135,13 +106,80 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: User) => void }) {
           </label>
           {error && <div className="error">{error}</div>}
           <button className="btn btn-primary" disabled={busy} type="submit">
-            {busy ? 'Please wait…' : mode === 'signup' ? 'Create account' : 'Continue'}
+            {busy ? 'Please wait…' : 'Continue'}
           </button>
         </form>
-        <p className="muted">
-          Phone already has data? Sync there first (Settings → Cloud sync → Sync now), then log in here with the same email.
-        </p>
       </div>
+    </div>
+  );
+}
+
+function SparkBars({ values }: { values: number[] }) {
+  const bars = barsPath(values, 220, 54);
+  return (
+    <svg className="mini-chart" viewBox="0 0 220 54" preserveAspectRatio="none">
+      {bars.map((b, i) => (
+        <rect key={i} x={b.x} y={b.y} width={b.w} height={b.h} rx={3} fill="var(--chart)" opacity={0.35 + (i / bars.length) * 0.65} />
+      ))}
+    </svg>
+  );
+}
+
+function SparkLine({ values, accent = false }: { values: number[]; accent?: boolean }) {
+  const { line, area } = areaPath(values, 220, 54, 4);
+  const stroke = accent ? 'rgba(255,255,255,0.95)' : 'var(--chart)';
+  const fill = accent ? 'rgba(255,255,255,0.2)' : 'var(--chart-fill)';
+  return (
+    <svg className="mini-chart" viewBox="0 0 220 54" preserveAspectRatio="none">
+      <path d={area} fill={fill} />
+      <path d={line} fill="none" stroke={stroke} strokeWidth="2.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function AreaChart({ values }: { values: number[] }) {
+  const { line, area } = areaPath(values, 640, 180, 12);
+  return (
+    <div className="chart-wrap">
+      <svg viewBox="0 0 640 180" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="finFill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--chart)" stopOpacity="0.35" />
+            <stop offset="100%" stopColor="var(--chart)" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        <path d={area} fill="url(#finFill)" />
+        <path d={line} fill="none" stroke="var(--chart)" strokeWidth="3" strokeLinecap="round" />
+      </svg>
+    </div>
+  );
+}
+
+function Gauge({ pct }: { pct: number }) {
+  const p = Math.max(0, Math.min(100, pct));
+  const r = 62;
+  const c = Math.PI * r;
+  const dash = (p / 100) * c;
+  return (
+    <div className="gauge">
+      <svg viewBox="0 0 160 100">
+        <path
+          d="M 18 90 A 62 62 0 0 1 142 90"
+          fill="none"
+          stroke="var(--bg-soft)"
+          strokeWidth="14"
+          strokeLinecap="round"
+        />
+        <path
+          d="M 18 90 A 62 62 0 0 1 142 90"
+          fill="none"
+          stroke="var(--accent)"
+          strokeWidth="14"
+          strokeLinecap="round"
+          strokeDasharray={`${dash} ${c}`}
+        />
+      </svg>
+      <div className="center">{Math.round(p)}%</div>
     </div>
   );
 }
@@ -150,54 +188,41 @@ function AddSheet({
   open,
   onClose,
   onSaved,
-  preset,
 }: {
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
-  preset: 'expense' | 'income';
 }) {
   const tables = getTables();
   const accounts = activeAccounts(tables);
-  const categories = tables.categories || [];
-  const [type, setType] = useState<'expense' | 'income'>(preset);
+  const [type, setType] = useState<'expense' | 'income'>('expense');
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
   const [accountId, setAccountId] = useState<number | ''>('');
-  const [categoryId, setCategoryId] = useState<number | ''>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setType(preset);
     setAmount('');
     setNote('');
     setError(null);
     setAccountId(accounts[0]?.id != null ? Number(accounts[0].id) : '');
-    const cats = categories.filter((c) => c.kind === preset);
-    setCategoryId(cats[0]?.id != null ? Number(cats[0].id) : '');
-  }, [open, preset]);
+  }, [open]);
 
   if (!open) return null;
-  const kindCats = categories.filter((c) => c.kind === type);
+  const cats = (tables.categories || []).filter((c) => c.kind === type);
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
     const amt = Number(amount);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      setError('Enter a valid amount');
-      return;
-    }
-    if (!accounts.length) {
-      setError('No accounts — sync from the FinUp app first.');
-      return;
-    }
+    if (!Number.isFinite(amt) || amt <= 0) return setError('Enter a valid amount');
+    if (!accounts.length) return setError('Sync from phone first, or add an account there.');
     setBusy(true);
     const next = structuredClone(getTables());
     const id = nextLocalId('transactions');
     const now = Date.now();
-    const cat = kindCats.find((c) => Number(c.id) === Number(categoryId)) || kindCats[0];
+    const cat = cats[0];
     next.transactions = [...(next.transactions || []), {
       id,
       account_id: accountId === '' ? null : accountId,
@@ -231,31 +256,22 @@ function AddSheet({
   }
 
   return (
-    <div className="backdrop" onClick={onClose}>
+    <div className="sheet-backdrop" onClick={onClose}>
       <div className="sheet stack" onClick={(e) => e.stopPropagation()}>
-        <div className="handle" />
-        <h3>Add {type}</h3>
+        <h3>Add transaction</h3>
         <form className="stack" onSubmit={save}>
-          <div className="filters">
+          <div className="seg" style={{ width: 'fit-content' }}>
             <button type="button" className={type === 'expense' ? 'on' : ''} onClick={() => setType('expense')}>Expense</button>
             <button type="button" className={type === 'income' ? 'on' : ''} onClick={() => setType('income')}>Income</button>
           </div>
-          <label className="field">Amount
-            <input inputMode="decimal" required autoFocus value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="500" />
-          </label>
-          <label className="field">Account
+          <label className="field">Amount<input inputMode="decimal" required value={amount} onChange={(e) => setAmount(e.target.value)} autoFocus /></label>
+          <label className="field">
+            Account
             <select value={accountId} onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : '')}>
               {accounts.map((a) => <option key={String(a.id)} value={Number(a.id)}>{String(a.name)}</option>)}
             </select>
           </label>
-          <label className="field">Category
-            <select value={categoryId} onChange={(e) => setCategoryId(e.target.value ? Number(e.target.value) : '')}>
-              {kindCats.map((c) => <option key={String(c.id)} value={Number(c.id)}>{String(c.name)}</option>)}
-            </select>
-          </label>
-          <label className="field">Note
-            <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" />
-          </label>
+          <label className="field">Note<input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" /></label>
           {error && <div className="error">{error}</div>}
           <button className="btn btn-primary" disabled={busy} type="submit">{busy ? 'Saving…' : 'Save & sync'}</button>
         </form>
@@ -265,78 +281,71 @@ function AddSheet({
 }
 
 function TxnRow({ t, tables }: { t: Row; tables: ReturnType<typeof getTables> }) {
-  const kind = String(t.type || 'expense');
-  const cls = kind === 'income' ? 'income' : kind === 'transfer' ? 'transfer' : 'expense';
+  const kind = t.type === 'income' ? 'income' : 'expense';
   const title = String(t.note || t.counterparty || catName(tables, t.category_id));
   return (
-    <div className="txn">
-      <div className={`txn-ico ${cls}`}>{title.slice(0, 1).toUpperCase()}</div>
+    <div className="txn-row">
+      <div className={`txn-ico ${kind}`}>{title.slice(0, 1).toUpperCase()}</div>
       <div>
-        <div className="txn-title">{title}</div>
-        <div className="txn-sub">{accName(tables, t.account_id)} · {catName(tables, t.category_id)} · {fmtWhen(t.occurred_at)}</div>
+        <div style={{ fontWeight: 650 }}>{title}</div>
+        <div className="muted">{accName(tables, t.account_id)} · {fmtWhen(t.occurred_at)}</div>
       </div>
-      <div className={cls === 'income' ? 'amt-income' : 'amt-expense'}>
-        {cls === 'income' ? '+' : '−'}{money(Number(t.amount) || 0)}
-      </div>
+      <div className={`amt ${kind}`}>{kind === 'income' ? '+' : '−'}{money(Number(t.amount) || 0)}</div>
     </div>
   );
 }
 
-function Dashboard({
-  user,
-  onLogout,
-  themeMode,
-  setThemeMode,
-}: {
-  user: User;
-  onLogout: () => void;
-  themeMode: ThemeMode;
-  setThemeMode: (m: ThemeMode) => void;
-}) {
+function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
   const [tab, setTab] = useState<Tab>('home');
   const [tick, setTick] = useState(0);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const [conflict, setConflict] = useState<SyncPayload | null>(null);
-  const [hide, setHide] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
-  const [addPreset, setAddPreset] = useState<'expense' | 'income'>('expense');
-  const [filter, setFilter] = useState<TxnFilter>('all');
+  const [q, setQ] = useState('');
+  const [theme, setTheme] = useState<ThemeMode>(() => getThemeMode());
+  const [range, setRange] = useState<'weekly' | 'monthly'>('monthly');
 
   const refresh = useCallback(() => setTick((n) => n + 1), []);
   const tables = useMemo(() => getTables(), [tick]);
   const accounts = activeAccounts(tables);
   const t = totals(tables);
-  const recent = sortedTransactions(tables, 10);
-  const allTxns = useMemo(() => {
+  const expenseSeries = dailyExpenses(tables, range === 'weekly' ? 7 : 30);
+  const incomeSeries = dailyIncome(tables, 14);
+  const mExp = monthExpense(tables);
+  const mInc = monthIncome(tables);
+  const saveRate = mInc > 0 ? Math.max(0, ((mInc - mExp) / mInc) * 100) : 0;
+  const spendRatio = mInc > 0 ? Math.min(100, (mExp / mInc) * 100) : mExp > 0 ? 100 : 0;
+  const empty = rowCount(tables, 'transactions') === 0;
+
+  const filtered = useMemo(() => {
     const rows = sortedTransactions(tables);
-    return filter === 'all' ? rows : rows.filter((x) => x.type === filter);
-  }, [tables, filter]);
-  const emptyCloud = rowCount(tables, 'transactions') === 0;
-  const greet = user.name ? `Hi, ${user.name}` : 'Hello there';
-  const showAmt = (n: number) => (hide ? '₹ • • • •' : money(n));
+    const qq = q.trim().toLowerCase();
+    if (!qq) return rows;
+    return rows.filter((r) => {
+      const hay = `${r.note || ''} ${r.counterparty || ''} ${catName(tables, r.category_id)} ${accName(tables, r.account_id)}`.toLowerCase();
+      return hay.includes(qq);
+    });
+  }, [tables, q]);
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
 
   useEffect(() => {
     void (async () => {
       const res = await runSync();
       if (!res.ok && res.conflict) setConflict(res.conflict);
       else if (!res.ok) setStatus(res.error);
-      else setStatus(res.pulled ? 'Updated from cloud' : 'Up to date');
+      else setStatus(res.pulled ? 'Pulled from cloud' : 'Up to date');
       refresh();
     })();
     const stop = connectRealtime(() => {
       setStatus('Updated from phone');
       refresh();
     });
-    const hourly = window.setInterval(() => {
-      void runSync().then((res) => {
-        if (!res.ok && res.conflict) setConflict(res.conflict);
-        refresh();
-      });
-    }, 60 * 60 * 1000);
     return () => {
       stop();
-      window.clearInterval(hourly);
       disconnectRealtime();
     };
   }, [refresh]);
@@ -346,245 +355,259 @@ function Dashboard({
     setConflict(null);
     const res = force ? await forcePushLocal() : await runSync();
     if (!res.ok && res.conflict) setConflict(res.conflict);
-    setStatus(res.ok ? (res.pulled ? 'Pulled from cloud' : 'Synced') : res.error);
+    setStatus(res.ok ? 'Synced' : res.error);
     refresh();
     setBusy(false);
   }
 
+  function cycleTheme() {
+    const order: ThemeMode[] = ['light', 'dark', 'system'];
+    const next = order[(order.indexOf(theme) + 1) % order.length]!;
+    setTheme(next);
+    setThemeMode(next);
+  }
+
+  const first = (user.name || 'there').split(' ')[0];
+
   return (
-    <div className="app">
-      {tab === 'home' && (
-        <>
-          <header className="hero">
-            <div className="hero-top">
-              <div className="logo" style={{ width: 34, height: 34, borderRadius: 11 }} />
-              <div className="greet">{greet}</div>
-              {busy && <span className="muted" style={{ color: 'rgba(255,255,255,0.7)', fontSize: 12 }}>…</span>}
-              <button className="btn-icon" type="button" title="Hide amounts" onClick={() => setHide((v) => !v)}>
-                {hide ? '🙈' : '👁'}
-              </button>
-              <button className="btn-icon" type="button" title="Sync" disabled={busy} onClick={() => syncNow(false)}>
-                ↻
-              </button>
-              <button className="btn-icon" type="button" title="More" onClick={() => setTab('more')}>
-                ⚙
-              </button>
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="side-logo">F</div>
+        <button className={`side-btn ${tab === 'home' ? 'active' : ''}`} title="Home" onClick={() => setTab('home')}>⌂</button>
+        <button className={`side-btn ${tab === 'activity' ? 'active' : ''}`} title="Activity" onClick={() => setTab('activity')}>☰</button>
+        <button className="side-btn" title="Add" onClick={() => setAddOpen(true)}>+</button>
+        <button className={`side-btn ${tab === 'accounts' ? 'active' : ''}`} title="Accounts" onClick={() => setTab('accounts')}>₹</button>
+        <button className={`side-btn ${tab === 'settings' ? 'active' : ''}`} title="Settings" onClick={() => setTab('settings')}>⚙</button>
+        <div className="side-spacer" />
+        <button className="side-btn" title="Theme" onClick={cycleTheme}>{theme === 'dark' ? '☾' : '☀'}</button>
+        <button className="side-btn" title="Log out" onClick={onLogout}>⎋</button>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <div className="hello">
+            <h1>Hello, {first}!</h1>
+            <p>Explore balances, spending and activity across FinUp.</p>
+          </div>
+          <div className="top-actions">
+            <label className="search">
+              <span>⌕</span>
+              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search transactions" />
+            </label>
+            <button className="btn btn-ghost" disabled={busy} onClick={() => syncNow(false)}>Sync</button>
+            <button className="icon-btn" title="Theme" onClick={cycleTheme}>{theme === 'dark' ? '☾' : '☀'}</button>
+          </div>
+        </header>
+
+        <div className="row">
+          <span className={`pill ${isDirty() ? 'warn' : 'ok'}`}>{isDirty() ? 'Pending sync' : 'In sync'}</span>
+          <span className="muted">rev {getRevision()} · {getLastSync() ? new Date(getLastSync()!).toLocaleString() : 'never synced'}</span>
+          {status && <span className="muted">{status}</span>}
+        </div>
+
+        {empty && (
+          <div className="banner warn stack">
+            <strong>Phone data not in cloud yet</strong>
+            <span>On FinUp app → Settings → Cloud sync → Sync now (Keep this phone if asked). Then Sync here.</span>
+          </div>
+        )}
+
+        {conflict && (
+          <div className="card stack banner warn">
+            <strong>Sync conflict</strong>
+            <div className="row">
+              <button className="btn btn-primary" onClick={() => { applyRemoteTables(conflict); setConflict(null); refresh(); }}>Keep cloud</button>
+              <button className="btn btn-ghost" onClick={() => syncNow(true)}>Keep browser</button>
             </div>
-            <div className="hero-balance">
-              <div className="amt">{showAmt(t.balance)}</div>
-              <div className="hint">
-                Total balance · {accounts.length} {accounts.length === 1 ? 'account' : 'accounts'}
+          </div>
+        )}
+
+        {tab === 'home' && (
+          <>
+            <section className="grid-kpi">
+              <div className="card kpi">
+                <div className="label">Spent this month</div>
+                <div className="value">{money(mExp)}</div>
+                <div className={`delta ${mExp > 0 ? 'down' : ''}`}>Today {money(t.today)}</div>
+                <SparkBars values={expenseSeries.slice(-10)} />
               </div>
-            </div>
-            <div className="hero-accounts-head">
-              <h2>My Accounts</h2>
-              <button type="button" onClick={() => setTab('accounts')}>See all</button>
-            </div>
-            <div className="rail">
-              {accounts.length === 0 && (
-                <div className="acc-card g1">
-                  <div>
-                    <div className="name">No accounts yet</div>
-                    <div className="meta">Sync from the FinUp app</div>
+              <div className="card kpi">
+                <div className="label">Income this month</div>
+                <div className="value">{money(mInc)}</div>
+                <div className="delta up">All time {money(t.income)}</div>
+                <SparkLine values={incomeSeries} />
+              </div>
+              <div className="card kpi">
+                <div className="label">Expense all time</div>
+                <div className="value">{money(t.expense)}</div>
+                <div className="delta">{rowCount(tables, 'transactions')} transactions</div>
+              </div>
+              <div className="card kpi kpi-accent">
+                <div className="label">Balance</div>
+                <div className="value">{money(t.balance)}</div>
+                <div className="delta">{accounts.length} accounts</div>
+                <SparkLine values={expenseSeries.slice(-12)} accent />
+              </div>
+            </section>
+
+            <section className="grid-mid">
+              <div className="card">
+                <div className="card-head">
+                  <h3>Balance</h3>
+                  <div className="seg">
+                    <button type="button" className={range === 'weekly' ? 'on' : ''} onClick={() => setRange('weekly')}>Weekly</button>
+                    <button type="button" className={range === 'monthly' ? 'on' : ''} onClick={() => setRange('monthly')}>Monthly</button>
                   </div>
-                  <div className="bal">₹0</div>
                 </div>
-              )}
-              {accounts.map((a, i) => (
-                <div key={String(a.id)} className={`acc-card g${Number(a.color_index ?? i) % 4}`}>
-                  <div>
-                    <div className="name">{String(a.name)}</div>
-                    <div className="meta">
-                      {String(a.type || 'account')}
-                      {a.last4 ? ` · ••${a.last4}` : ''}
+                <div className="stat-row">
+                  <div className="s">
+                    <div className="l">Save rate</div>
+                    <div className="v">{saveRate.toFixed(1)}%</div>
+                  </div>
+                  <div className="s">
+                    <div className="l">Balance</div>
+                    <div className="v">{money(t.balance)}</div>
+                  </div>
+                </div>
+                <AreaChart values={expenseSeries} />
+              </div>
+
+              <div className="card">
+                <div className="card-head"><h3>Total expense</h3></div>
+                <div className="value" style={{ fontFamily: 'Fraunces, Georgia, serif', fontSize: '1.7rem' }}>{money(mExp)}</div>
+                <p className="muted">
+                  {mInc > 0
+                    ? `${spendRatio.toFixed(0)}% of this month’s income`
+                    : 'Add income on phone or web to see ratio'}
+                </p>
+                <Gauge pct={spendRatio || (mExp > 0 ? 65 : 0)} />
+              </div>
+
+              <div className="card profile">
+                <div className="avatar">{(user.name || user.email || 'F').slice(0, 1).toUpperCase()}</div>
+                <div className="name">{user.name || 'FinUp user'}</div>
+                <div className="mail">{user.email}</div>
+                <div className="profile-stats">
+                  <div><strong>{accounts.length}</strong><span>Accounts</span></div>
+                  <div><strong>{rowCount(tables, 'transactions')}</strong><span>Txns</span></div>
+                  <div><strong>{rowCount(tables, 'people')}</strong><span>People</span></div>
+                </div>
+              </div>
+            </section>
+
+            <section className="grid-bot">
+              <div className="card">
+                <div className="card-head">
+                  <h3>Your accounts</h3>
+                  <button className="btn btn-primary" type="button" onClick={() => setTab('accounts')}>View all</button>
+                </div>
+                <p className="muted">Cards synced from FinUp on your phone and web.</p>
+                <div className="account-stack">
+                  {(accounts.slice(0, 3).length ? accounts.slice(0, 3) : [{ id: 0, name: 'No account yet', type: 'cash', balance: 0, color_index: 0 }]).map((a, i) => (
+                    <div
+                      key={String(a.id)}
+                      className="stack-card"
+                      style={{
+                        top: i * 28,
+                        zIndex: 3 - i,
+                        transform: `scale(${1 - i * 0.04})`,
+                        background: ACCOUNT_GRADIENTS[Number(a.color_index || i) % ACCOUNT_GRADIENTS.length],
+                      }}
+                    >
+                      <div className="nm">{String(a.name)}</div>
+                      <div className="mt">{String(a.type || 'account')}</div>
+                      <div className="bl">{money(Number(a.balance) || 0)}</div>
                     </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-head"><h3>Your transfers</h3></div>
+                <div className="txn-list">
+                  {!filtered.length && <p className="muted">No transactions yet.</p>}
+                  {filtered.slice(0, 6).map((row) => (
+                    <TxnRow key={String(row.id)} t={row} tables={tables} />
+                  ))}
+                </div>
+              </div>
+
+              <div className="card stack" style={{ alignContent: 'center' }}>
+                <div style={{
+                  width: 64, height: 64, borderRadius: 20, display: 'grid', placeItems: 'center',
+                  background: 'var(--accent-soft)', color: 'var(--accent)', fontSize: 28,
+                }}>☁</div>
+                <h3 style={{ margin: 0 }}>Keep you synced</h3>
+                <p className="muted">Two-way sync with the FinUp Android app. Offline on phone, same ledger on web.</p>
+                <button className="btn btn-primary" disabled={busy} onClick={() => syncNow(false)}>Sync now</button>
+              </div>
+            </section>
+          </>
+        )}
+
+        {tab === 'activity' && (
+          <div className="card">
+            <h2 className="page-title">Activity</h2>
+            <div className="txn-list">
+              {!filtered.length && <p className="muted">Nothing matched.</p>}
+              {filtered.map((row) => <TxnRow key={String(row.id)} t={row} tables={tables} />)}
+            </div>
+          </div>
+        )}
+
+        {tab === 'accounts' && (
+          <div className="stack">
+            <h2 className="page-title">Accounts</h2>
+            <div className="grid-kpi">
+              {accounts.map((a, i) => (
+                <div
+                  key={String(a.id)}
+                  className="card"
+                  style={{
+                    background: ACCOUNT_GRADIENTS[Number(a.color_index || i) % ACCOUNT_GRADIENTS.length],
+                    color: '#fff', border: 0,
+                  }}
+                >
+                  <div className="label" style={{ color: 'rgba(255,255,255,0.85)' }}>{String(a.type)}</div>
+                  <div className="value" style={{ color: '#fff' }}>{String(a.name)}</div>
+                  <div style={{ marginTop: 16, fontFamily: 'Fraunces, Georgia, serif', fontSize: '1.4rem' }}>
+                    {money(Number(a.balance) || 0)}
                   </div>
-                  <div className="bal">{showAmt(Number(a.balance) || 0)}</div>
                 </div>
               ))}
             </div>
-          </header>
+          </div>
+        )}
 
-          {emptyCloud && (
-            <div className="banner warn">
-              <b>Phone data isn’t in cloud yet.</b>
-              <div style={{ marginTop: 6 }}>
-                On phone: Settings → Cloud sync → Sync now (choose Keep this phone if asked). Then sync here.
-              </div>
-              <div className="actions">
-                <button className="btn btn-primary" style={{ width: 'auto', padding: '10px 16px' }} disabled={busy} onClick={() => syncNow(false)}>
-                  Pull again
-                </button>
-              </div>
-            </div>
-          )}
-
-          {conflict && (
-            <div className="banner warn">
-              <b>Sync conflict</b>
-              <div style={{ marginTop: 6 }}>Cloud changed on another device. Prefer cloud if the phone has your full ledger.</div>
-              <div className="actions">
-                <button className="btn btn-primary" style={{ width: 'auto' }} onClick={() => { applyRemoteTables(conflict); setConflict(null); refresh(); }}>
-                  Keep cloud
-                </button>
-                <button className="btn btn-ghost" disabled={busy} onClick={() => syncNow(true)}>Keep browser</button>
+        {tab === 'settings' && (
+          <div className="card stack" style={{ maxWidth: 520 }}>
+            <h2 className="page-title">Settings</h2>
+            <div className="row"><span className="muted">Theme</span>
+              <div className="seg">
+                {(['light', 'dark', 'system'] as ThemeMode[]).map((m) => (
+                  <button key={m} type="button" className={theme === m ? 'on' : ''} onClick={() => { setTheme(m); setThemeMode(m); }}>
+                    {m}
+                  </button>
+                ))}
               </div>
             </div>
-          )}
-
-          <div className="body">
-            <div className="toolbar" style={{ padding: 0, marginBottom: 12 }}>
-              <span className={`pill ${isDirty() ? 'warn' : 'ok'}`}>{isDirty() ? 'Pending sync' : 'In sync'}</span>
-              <span className="muted" style={{ fontSize: 12 }}>
-                {getLastSync() ? new Date(getLastSync()!).toLocaleString() : 'Never synced'}
-                {status ? ` · ${status}` : ''}
-              </span>
-            </div>
-
-            <div className="row2">
-              <div className="stat-card">
-                <div className="stat-ico" style={{ background: 'rgba(52,184,146,0.15)', color: 'var(--income)' }}>↓</div>
-                <div className="lbl">Income</div>
-                <div className="val" style={{ color: 'var(--income)' }}>{showAmt(t.income)}</div>
-              </div>
-              <div className="stat-card">
-                <div className="stat-ico" style={{ background: 'rgba(229,103,127,0.15)', color: 'var(--expense)' }}>↑</div>
-                <div className="lbl">Expense</div>
-                <div className="val" style={{ color: 'var(--expense)' }}>{showAmt(t.expense)}</div>
-              </div>
-            </div>
-
-            <div className="quick">
-              <button type="button" onClick={() => { setAddPreset('expense'); setAddOpen(true); }}>
-                <span className="bub" style={{ background: 'rgba(229,103,127,0.16)', color: 'var(--expense)' }}>−</span>
-                Expense
-              </button>
-              <button type="button" onClick={() => { setAddPreset('income'); setAddOpen(true); }}>
-                <span className="bub" style={{ background: 'rgba(52,184,146,0.16)', color: 'var(--income)' }}>＋</span>
-                Income
-              </button>
-              <button type="button" onClick={() => setTab('activity')}>
-                <span className="bub" style={{ background: 'rgba(142,139,234,0.16)', color: 'var(--lavender)' }}>☰</span>
-                Activity
-              </button>
-            </div>
-
-            <div className="section">
-              <h2>Recent</h2>
-              <button type="button" onClick={() => setTab('activity')}>See all</button>
-            </div>
-            <div className="card">
-              {!recent.length && <p className="muted" style={{ padding: 12 }}>No transactions yet. Sync from your phone.</p>}
-              {recent.map((row) => <TxnRow key={String(row.id)} t={row} tables={tables} />)}
-            </div>
+            <p className="muted">Signed in as {user.email}</p>
+            <button className="btn btn-ghost" onClick={onLogout}>Log out</button>
           </div>
-        </>
-      )}
+        )}
+      </main>
 
-      {tab === 'activity' && (
-        <div className="page-pad">
-          <h1 className="page-title">Activity</h1>
-          <div className="filters">
-            {(['all', 'expense', 'income'] as TxnFilter[]).map((f) => (
-              <button key={f} type="button" className={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>
-                {f[0].toUpperCase() + f.slice(1)}
-              </button>
-            ))}
-          </div>
-          <div className="card">
-            {!allTxns.length && <p className="muted" style={{ padding: 12 }}>Nothing here yet.</p>}
-            {allTxns.map((row) => <TxnRow key={String(row.id)} t={row} tables={tables} />)}
-          </div>
-        </div>
-      )}
-
-      {tab === 'accounts' && (
-        <div className="page-pad stack">
-          <h1 className="page-title">Accounts</h1>
-          <p className="muted" style={{ marginTop: -8 }}>{showAmt(t.balance)} total</p>
-          {accounts.map((a, i) => (
-            <div key={String(a.id)} className={`acc-card g${Number(a.color_index ?? i) % 4}`} style={{ flex: 'none', maxWidth: 'none' }}>
-              <div>
-                <div className="name">{String(a.name)}</div>
-                <div className="meta">{String(a.type || 'account')}{a.last4 ? ` · ••${a.last4}` : ''}</div>
-              </div>
-              <div className="bal">{showAmt(Number(a.balance) || 0)}</div>
-            </div>
-          ))}
-          {!accounts.length && <div className="card" style={{ padding: 16 }}><p className="muted">No accounts. Sync from the app.</p></div>}
-        </div>
-      )}
-
-      {tab === 'more' && (
-        <div className="page-pad stack">
-          <h1 className="page-title">Settings</h1>
-          <div className="card" style={{ padding: 16 }}>
-            <div style={{ fontWeight: 700 }}>{user.name || 'FinUp user'}</div>
-            <div className="muted">{user.email}</div>
-            <div className="muted" style={{ marginTop: 8 }}>Revision {getRevision()}</div>
-          </div>
-          <div className="card stack" style={{ padding: 16 }}>
-            <strong>Appearance</strong>
-            <div className="seg">
-              {([
-                ['light', 'Light'],
-                ['dark', 'Dark'],
-                ['system', 'System'],
-              ] as const).map(([id, label]) => (
-                <button key={id} type="button" className={themeMode === id ? 'on' : ''} onClick={() => setThemeMode(id)}>
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="card stack" style={{ padding: 16 }}>
-            <strong>Cloud</strong>
-            <span className="muted">
-              {isDirty() ? 'Local changes pending' : 'In sync'} · {getLastSync() ? new Date(getLastSync()!).toLocaleString() : 'never'}
-            </span>
-            <button className="btn btn-primary" disabled={busy} onClick={() => syncNow(false)}>Sync now</button>
-          </div>
-          <div className="card" style={{ padding: 16 }}>
-            <div className="muted">
-              People {rowCount(tables, 'people')} · Budgets {rowCount(tables, 'budgets')} · Goals {rowCount(tables, 'goals')} · Categories {rowCount(tables, 'categories')}
-            </div>
-          </div>
-          <button className="btn btn-ghost" onClick={onLogout}>Log out</button>
-        </div>
-      )}
-
-      <nav className="nav">
-        {(
-          [
-            ['home', 'Home', '⌂'],
-            ['activity', 'Activity', '☰'],
-            ['accounts', 'Accounts', '₹'],
-            ['more', 'More', '⚙'],
-          ] as const
-        ).map(([id, label, ico]) => (
-          <button key={id} type="button" className={tab === id ? 'on' : ''} onClick={() => setTab(id)}>
-            <span className="dot">{ico}</span>
-            {label}
-          </button>
-        ))}
-      </nav>
-
-      <AddSheet
-        open={addOpen}
-        preset={addPreset}
-        onClose={() => setAddOpen(false)}
-        onSaved={() => { setStatus('Saved'); refresh(); setTab('home'); }}
-      />
+      <AddSheet open={addOpen} onClose={() => setAddOpen(false)} onSaved={() => { setStatus('Saved'); refresh(); setTab('home'); }} />
     </div>
   );
 }
 
 export default function App() {
-  const { mode, setMode } = useTheme();
   const [user, setUser] = useState<User | null>(() => (getToken() ? getUser() : null));
   const [booting, setBooting] = useState(!!getToken());
 
   useEffect(() => {
+    applyTheme();
     const token = getToken();
     if (!token) {
       setBooting(false);
@@ -608,15 +631,18 @@ export default function App() {
   }, []);
 
   if (booting) {
-    return <div className="auth-wrap"><p className="muted">Loading FinUp…</p></div>;
+    return (
+      <div className="auth-wrap">
+        <p className="muted">Loading FinUp…</p>
+      </div>
+    );
   }
+
   if (!user) return <AuthScreen onAuthed={setUser} />;
 
   return (
     <Dashboard
       user={user}
-      themeMode={mode}
-      setThemeMode={setMode}
       onLogout={() => {
         disconnectRealtime();
         clearSession();
