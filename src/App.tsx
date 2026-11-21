@@ -75,7 +75,7 @@ function AuthScreen({ onAuthed }: { onAuthed: (u: User) => void }) {
         <div className="row">
           <div className="side-logo" style={{ margin: 0 }}>F</div>
           <div>
-            <h1 style={{ margin: 0, fontFamily: 'Fraunces, Georgia, serif' }}>FinUp</h1>
+            <h1 className="display" style={{ margin: 0, fontSize: '1.5rem' }}>FinUp</h1>
             <p className="muted" style={{ margin: 0 }}>
               Same money on phone & web
             </p>
@@ -474,7 +474,7 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
 
               <div className="card">
                 <div className="card-head"><h3>Total expense</h3></div>
-                <div className="value" style={{ fontFamily: 'Fraunces, Georgia, serif', fontSize: '1.7rem' }}>{money(mExp)}</div>
+                <div className="display" style={{ fontSize: '1.45rem', marginTop: 4 }}>{money(mExp)}</div>
                 <p className="muted">
                   {mInc > 0
                     ? `${spendRatio.toFixed(0)}% of this month’s income`
@@ -501,23 +501,38 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
                   <h3>Your accounts</h3>
                   <button className="btn btn-primary" type="button" onClick={() => setTab('accounts')}>View all</button>
                 </div>
-                <p className="muted">Cards synced from FinUp on your phone and web.</p>
-                <div className="account-stack">
-                  {(accounts.slice(0, 3).length ? accounts.slice(0, 3) : [{ id: 0, name: 'No account yet', type: 'cash', balance: 0, color_index: 0 }]).map((a, i) => (
-                    <div
-                      key={String(a.id)}
-                      className="stack-card"
-                      style={{
-                        top: i * 28,
-                        zIndex: 3 - i,
-                        transform: `scale(${1 - i * 0.04})`,
-                        background: ACCOUNT_GRADIENTS[Number(a.color_index || i) % ACCOUNT_GRADIENTS.length],
-                      }}
-                    >
-                      <div className="nm">{String(a.name)}</div>
-                      <div className="mt">{String(a.type || 'account')}</div>
-                      <div className="bl">{money(Number(a.balance) || 0)}</div>
+                <p className="muted" style={{ margin: 0 }}>Synced from phone & web</p>
+                <div className="account-list">
+                  {!accounts.length && (
+                    <div className="wallet-card">
+                      <div className="wallet-chip" style={{ background: ACCOUNT_GRADIENTS[0] }}>₹</div>
+                      <div className="wallet-meta">
+                        <div className="nm">No accounts yet</div>
+                        <div className="mt">Sync from FinUp app</div>
+                      </div>
+                      <div className="wallet-bal">—</div>
                     </div>
+                  )}
+                  {accounts.slice(0, 4).map((a, i) => (
+                    <button
+                      key={String(a.id)}
+                      type="button"
+                      className="wallet-card"
+                      style={{ width: '100%', textAlign: 'left', cursor: 'pointer' }}
+                      onClick={() => setTab('accounts')}
+                    >
+                      <div
+                        className="wallet-chip"
+                        style={{ background: ACCOUNT_GRADIENTS[Number(a.color_index || i) % ACCOUNT_GRADIENTS.length] }}
+                      >
+                        {String(a.name || 'A').slice(0, 1).toUpperCase()}
+                      </div>
+                      <div className="wallet-meta">
+                        <div className="nm">{String(a.name)}</div>
+                        <div className="mt">{String(a.type || 'account')}</div>
+                      </div>
+                      <div className="wallet-bal">{money(Number(a.balance) || 0)}</div>
+                    </button>
                   ))}
                 </div>
               </div>
@@ -558,21 +573,24 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
         {tab === 'accounts' && (
           <div className="stack">
             <h2 className="page-title">Accounts</h2>
-            <div className="grid-kpi">
+            <div className="account-list" style={{ maxWidth: 560 }}>
+              {!accounts.length && <p className="muted">No accounts synced yet.</p>}
               {accounts.map((a, i) => (
-                <div
-                  key={String(a.id)}
-                  className="card"
-                  style={{
-                    background: ACCOUNT_GRADIENTS[Number(a.color_index || i) % ACCOUNT_GRADIENTS.length],
-                    color: '#fff', border: 0,
-                  }}
-                >
-                  <div className="label" style={{ color: 'rgba(255,255,255,0.85)' }}>{String(a.type)}</div>
-                  <div className="value" style={{ color: '#fff' }}>{String(a.name)}</div>
-                  <div style={{ marginTop: 16, fontFamily: 'Fraunces, Georgia, serif', fontSize: '1.4rem' }}>
-                    {money(Number(a.balance) || 0)}
+                <div key={String(a.id)} className="wallet-card" style={{ padding: '16px 18px' }}>
+                  <div
+                    className="wallet-chip"
+                    style={{
+                      width: 52, height: 52, borderRadius: 16, fontSize: '1.1rem',
+                      background: ACCOUNT_GRADIENTS[Number(a.color_index || i) % ACCOUNT_GRADIENTS.length],
+                    }}
+                  >
+                    {String(a.name || 'A').slice(0, 1).toUpperCase()}
                   </div>
+                  <div className="wallet-meta">
+                    <div className="nm" style={{ maxWidth: 280, fontSize: '1.05rem' }}>{String(a.name)}</div>
+                    <div className="mt">{String(a.type || 'account')}</div>
+                  </div>
+                  <div className="wallet-bal" style={{ fontSize: '1.05rem' }}>{money(Number(a.balance) || 0)}</div>
                 </div>
               ))}
             </div>
