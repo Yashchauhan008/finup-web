@@ -1,10 +1,23 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, ApiError, type SyncPayload, type User } from './lib/api';
 import {
+  ACCOUNT_GRADIENTS,
+  accName,
+  activeAccounts,
+  catName,
+  fmtWhen,
+  money,
+  rowCount,
+  sortedTransactions,
+  totals,
+  type Row,
+} from './lib/data';
+import {
   applyRemoteTables,
   connectRealtime,
   disconnectRealtime,
   forcePushLocal,
+  pullOnly,
   runSync,
 } from './lib/sync';
 import {
@@ -15,7 +28,6 @@ import {
   getToken,
   getUser,
   isDirty,
-  markDirty,
   nextLocalId,
   setRevision,
   setSession,
@@ -24,14 +36,8 @@ import {
 import './index.css';
 
 type AuthMode = 'login' | 'signup';
-
-function money(n: number) {
-  return new Intl.NumberFormat('en-IN', {
-    style: 'currency',
-    currency: 'INR',
-    maximumFractionDigits: 0,
-  }).format(n || 0);
-}
+type Tab = 'home' | 'activity' | 'accounts' | 'add';
+type TxnFilter = 'all' | 'expense' | 'income';
 
 function AuthScreen({ onAuthed }: { onAuthed: (user: User) => void }) {
   const [mode, setMode] = useState<AuthMode>('login');
@@ -53,7 +59,8 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: User) => void }) {
       setSession(res.token, res.user);
       const me = await api.me(res.token);
       setRevision(me.sync.revision);
-      await runSync();
+      // Always pull cloud first — never push empty browser over phone data.
+      await pullOnly();
       onAuthed(res.user);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Auth failed');
@@ -69,22 +76,14 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: User) => void }) {
           <div className="brand-mark" />
           <div>
             <h1>FinUp</h1>
-            <p>Web · syncs with your phone</p>
+            <p>Web · same data as your phone</p>
           </div>
         </div>
         <div className="tabs">
-          <button
-            type="button"
-            className={mode === 'login' ? 'active' : ''}
-            onClick={() => setMode('login')}
-          >
+          <button type="button" className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>
             Log in
           </button>
-          <button
-            type="button"
-            className={mode === 'signup' ? 'active' : ''}
-            onClick={() => setMode('signup')}
-          >
+          <button type="button" className={mode === 'signup' ? 'active' : ''} onClick={() => setMode('signup')}>
             Sign up
           </button>
         </div>
@@ -97,24 +96,11 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: User) => void }) {
           )}
           <label className="field">
             Email
-            <input
-              type="email"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@email.com"
-            />
+            <input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@email.com" />
           </label>
           <label className="field">
             Password
-            <input
-              type="password"
-              required
-              minLength={6}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-            />
+            <input type="password" required minLength={6} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="••••••••" />
           </label>
           {error && <div className="error">{error}</div>}
           <button className="btn btn-primary" disabled={busy} type="submit">
@@ -122,109 +108,66 @@ function AuthScreen({ onAuthed }: { onAuthed: (user: User) => void }) {
           </button>
         </form>
         <p className="muted">
-          Same account as the FinUp app. Changes sync both ways to{' '}
-          <code>api.finup.yashchauhan.pro</code>.
+          Already using FinUp on your phone? Sign up / log in there first, tap <strong>Sync now</strong>, then open web with the same email.
         </p>
       </div>
     </div>
   );
 }
 
-function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
-  const [tick, setTick] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<string | null>(null);
-  const [conflict, setConflict] = useState<SyncPayload | null>(null);
-
-  const [type, setType] = useState<'expense' | 'income'>('expense');
+function AddSheet({
+  open,
+  onClose,
+  onSaved,
+  preset,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onSaved: () => void;
+  preset?: 'expense' | 'income';
+}) {
+  const tables = getTables();
+  const accounts = activeAccounts(tables);
+  const categories = tables.categories || [];
+  const [type, setType] = useState<'expense' | 'income'>(preset || 'expense');
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
-  const [accountId, setAccountId] = useState<number | ''>('');
-
-  const refresh = useCallback(() => setTick((n) => n + 1), []);
-
-  const tables = useMemo(() => getTables(), [tick]);
-  const accounts = tables.accounts || [];
-  const categories = tables.categories || [];
-  const transactions = useMemo(() => {
-    const rows = [...(tables.transactions || [])];
-    rows.sort((a, b) => Number(b.occurred_at || 0) - Number(a.occurred_at || 0));
-    return rows.slice(0, 80);
-  }, [tables]);
-
-  const totals = useMemo(() => {
-    let income = 0;
-    let expense = 0;
-    for (const t of tables.transactions || []) {
-      const amt = Number(t.amount) || 0;
-      if (t.type === 'income') income += amt;
-      if (t.type === 'expense') expense += amt;
-    }
-    const balance = accounts.reduce((s, a) => s + (Number(a.balance) || 0), 0);
-    return { income, expense, balance };
-  }, [tables, accounts]);
+  const [accountId, setAccountId] = useState<number | ''>(accounts[0]?.id != null ? Number(accounts[0].id) : '');
+  const [categoryId, setCategoryId] = useState<number | ''>('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    void (async () => {
-      const res = await runSync();
-      if (!res.ok && res.conflict) setConflict(res.conflict);
-      else if (!res.ok) setStatus(res.error);
-      else setStatus(res.pushed ? 'Pushed local changes' : res.pulled ? 'Pulled from cloud' : 'Up to date');
-      refresh();
-    })();
-    const stop = connectRealtime(() => {
-      setStatus('Updated from another device');
-      refresh();
-    });
-    const hourly = window.setInterval(() => {
-      void runSync().then((res) => {
-        if (!res.ok && res.conflict) setConflict(res.conflict);
-        refresh();
-      });
-    }, 60 * 60 * 1000);
-    return () => {
-      stop();
-      window.clearInterval(hourly);
-      disconnectRealtime();
-    };
-  }, [refresh]);
+    if (!open) return;
+    setType(preset || 'expense');
+    setAmount('');
+    setNote('');
+    setError(null);
+    setAccountId(accounts[0]?.id != null ? Number(accounts[0].id) : '');
+    const cats = categories.filter((c) => c.kind === (preset || 'expense'));
+    setCategoryId(cats[0]?.id != null ? Number(cats[0].id) : '');
+  }, [open, preset]);
 
-  useEffect(() => {
-    if (accountId === '' && accounts[0]?.id != null) {
-      setAccountId(Number(accounts[0].id));
-    }
-  }, [accounts, accountId]);
+  if (!open) return null;
 
-  async function syncNow(force = false) {
-    setBusy(true);
-    setStatus(null);
-    setConflict(null);
-    const res = force ? await forcePushLocal() : await runSync();
-    if (!res.ok && res.conflict) {
-      setConflict(res.conflict);
-      setStatus(res.error);
-    } else if (!res.ok) {
-      setStatus(res.error);
-    } else {
-      setStatus(force ? 'Forced push to cloud' : 'Synced');
-    }
-    refresh();
-    setBusy(false);
-  }
+  const kindCats = categories.filter((c) => c.kind === type);
 
-  function addTxn(e: React.FormEvent) {
+  async function save(e: React.FormEvent) {
     e.preventDefault();
     const amt = Number(amount);
     if (!Number.isFinite(amt) || amt <= 0) {
-      setStatus('Enter a valid amount');
+      setError('Enter a valid amount');
       return;
     }
+    if (!accounts.length) {
+      setError('Create an account first, or sync from the phone.');
+      return;
+    }
+    setBusy(true);
     const next = structuredClone(getTables());
     const id = nextLocalId('transactions');
     const now = Date.now();
-    const expenseCat = categories.find((c) => c.kind === 'expense');
-    const incomeCat = categories.find((c) => c.kind === 'income');
-    const cat = type === 'expense' ? expenseCat : incomeCat;
+    const cat = kindCats.find((c) => Number(c.id) === Number(categoryId)) || kindCats[0];
     next.transactions = next.transactions || [];
     next.transactions.push({
       id,
@@ -244,7 +187,6 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
       created_at: now,
       affects_balance: 1,
     });
-
     if (accountId !== '') {
       next.accounts = (next.accounts || []).map((a) => {
         if (Number(a.id) !== accountId) return a;
@@ -256,47 +198,150 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
         };
       });
     }
-
     setTables(next, { dirty: true });
-    setAmount('');
-    setNote('');
-    refresh();
-    void syncNow();
+    await runSync();
+    setBusy(false);
+    onSaved();
+    onClose();
   }
 
-  function ensureAccount() {
-    const next = structuredClone(getTables());
-    const id = nextLocalId('accounts');
-    const now = Date.now();
-    next.accounts = next.accounts || [];
-    next.accounts.push({
-      id,
-      name: 'Cash',
-      type: 'cash',
-      bank: null,
-      last4: null,
-      balance: 0,
-      color_index: 0,
-      balance_updated_at: now,
-      archived: 0,
-      created_at: now,
+  return (
+    <div className="sheet-backdrop" onClick={onClose}>
+      <div className="sheet stack" onClick={(e) => e.stopPropagation()}>
+        <h3>Add {type}</h3>
+        <form className="stack" onSubmit={save}>
+          <div className="filters">
+            <button type="button" className={type === 'expense' ? 'on' : ''} onClick={() => setType('expense')}>
+              Expense
+            </button>
+            <button type="button" className={type === 'income' ? 'on' : ''} onClick={() => setType('income')}>
+              Income
+            </button>
+          </div>
+          <label className="field">
+            Amount
+            <input inputMode="decimal" required value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="500" autoFocus />
+          </label>
+          <label className="field">
+            Account
+            <select value={accountId} onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : '')}>
+              {accounts.map((a) => (
+                <option key={String(a.id)} value={Number(a.id)}>
+                  {String(a.name)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            Category
+            <select value={categoryId} onChange={(e) => setCategoryId(e.target.value ? Number(e.target.value) : '')}>
+              {kindCats.map((c) => (
+                <option key={String(c.id)} value={Number(c.id)}>
+                  {String(c.name)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            Note
+            <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" />
+          </label>
+          {error && <div className="error">{error}</div>}
+          <button className="btn btn-primary" disabled={busy} type="submit">
+            {busy ? 'Saving…' : 'Save & sync'}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function TxnRow({ t, tables }: { t: Row; tables: ReturnType<typeof getTables> }) {
+  const kind = t.type === 'income' ? 'income' : 'expense';
+  const title = String(t.note || t.counterparty || catName(tables, t.category_id));
+  const initials = title.slice(0, 1).toUpperCase();
+  return (
+    <div className="txn">
+      <div className={`txn-ico ${kind}`}>{initials}</div>
+      <div>
+        <div style={{ fontWeight: 650 }}>{title}</div>
+        <div className="muted">
+          {accName(tables, t.account_id)} · {catName(tables, t.category_id)} · {fmtWhen(t.occurred_at)}
+        </div>
+      </div>
+      <div className={`amount ${kind}`}>
+        {kind === 'income' ? '+' : '−'}
+        {money(Number(t.amount) || 0)}
+      </div>
+    </div>
+  );
+}
+
+function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
+  const [tab, setTab] = useState<Tab>('home');
+  const [tick, setTick] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<SyncPayload | null>(null);
+  const [addOpen, setAddOpen] = useState(false);
+  const [addPreset, setAddPreset] = useState<'expense' | 'income'>('expense');
+  const [filter, setFilter] = useState<TxnFilter>('all');
+
+  const refresh = useCallback(() => setTick((n) => n + 1), []);
+  const tables = useMemo(() => getTables(), [tick]);
+  const accounts = activeAccounts(tables);
+  const t = totals(tables);
+  const recent = sortedTransactions(tables, 8);
+  const allTxns = useMemo(() => {
+    const rows = sortedTransactions(tables);
+    if (filter === 'all') return rows;
+    return rows.filter((x) => x.type === filter);
+  }, [tables, filter]);
+  const emptyCloud = rowCount(tables, 'transactions') === 0 && accounts.length <= 1;
+
+  useEffect(() => {
+    void (async () => {
+      const res = await runSync();
+      if (!res.ok && res.conflict) setConflict(res.conflict);
+      else if (!res.ok) setStatus(res.error);
+      else setStatus(res.pulled ? 'Pulled from cloud' : res.pushed ? 'Pushed local changes' : 'Up to date');
+      refresh();
+    })();
+    const stop = connectRealtime(() => {
+      setStatus('Updated from phone');
+      refresh();
     });
-    if (!(next.categories || []).length) {
-      next.categories = [
-        { id: 1, name: 'Food', icon: 'food', color: 0xe5677f, kind: 'expense', sort: 0 },
-        { id: 2, name: 'Salary', icon: 'salary', color: 0x34b892, kind: 'income', sort: 1 },
-      ];
-    }
-    setTables(next, { dirty: true });
-    setAccountId(id);
+    const hourly = window.setInterval(() => {
+      void runSync().then((res) => {
+        if (!res.ok && res.conflict) setConflict(res.conflict);
+        refresh();
+      });
+    }, 60 * 60 * 1000);
+    return () => {
+      stop();
+      window.clearInterval(hourly);
+      disconnectRealtime();
+    };
+  }, [refresh]);
+
+  async function syncNow(force = false) {
+    setBusy(true);
+    setStatus(null);
+    setConflict(null);
+    const res = force ? await forcePushLocal() : await runSync();
+    if (!res.ok && res.conflict) {
+      setConflict(res.conflict);
+      setStatus(res.error);
+    } else if (!res.ok) setStatus(res.error);
+    else setStatus(force ? 'Forced push' : res.pulled ? 'Pulled from cloud' : 'Synced');
     refresh();
-    markDirty();
+    setBusy(false);
   }
 
-  const catName = (id: unknown) =>
-    categories.find((c) => Number(c.id) === Number(id))?.name?.toString() || '—';
-  const accName = (id: unknown) =>
-    accounts.find((a) => Number(a.id) === Number(id))?.name?.toString() || '—';
+  function openAdd(kind: 'expense' | 'income' = 'expense') {
+    setAddPreset(kind);
+    setAddOpen(true);
+  }
 
   return (
     <div className="app-shell stack">
@@ -307,7 +352,7 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
             <h1>FinUp</h1>
             <p>
               {user.name || user.email} · rev {getRevision()}
-              {isDirty() ? ' · unsaved local' : ''}
+              {isDirty() ? ' · pending' : ''}
             </p>
           </div>
         </div>
@@ -320,22 +365,30 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
       </div>
 
       <div className="row">
-        <span className={`pill ${isDirty() ? 'warn' : 'ok'}`}>
-          {isDirty() ? 'Local changes pending' : 'In sync'}
-        </span>
-        <span className="muted">
-          Last sync: {getLastSync() ? new Date(getLastSync()!).toLocaleString() : 'never'}
-        </span>
+        <span className={`pill ${isDirty() ? 'warn' : 'ok'}`}>{isDirty() ? 'Local changes pending' : 'In sync'}</span>
+        <span className="muted">Last sync: {getLastSync() ? new Date(getLastSync()!).toLocaleString() : 'never'}</span>
       </div>
-
       {status && <div className="muted">{status}</div>}
 
-      {conflict && (
-        <div className="card stack banner" style={{ background: 'rgba(229,103,127,0.08)' }}>
-          <strong>Sync conflict</strong>
-          <span className="muted">
-            Cloud revision {conflict.revision} is newer than this browser. Choose which copy to keep.
+      {emptyCloud && (
+        <div className="banner warn stack">
+          <strong>Phone data not in cloud yet</strong>
+          <span>
+            Your FinUp app still has the full ledger. On the phone open <b>Settings → Cloud sync</b>, make sure you’re logged in with{' '}
+            <b>{user.email}</b>, then tap <b>Sync now</b>. If it asks about a conflict, choose <b>Keep this phone</b>. Then tap Sync now here.
           </span>
+          <div className="row">
+            <button className="btn btn-solid" disabled={busy} onClick={() => syncNow(false)}>
+              Pull again
+            </button>
+          </div>
+        </div>
+      )}
+
+      {conflict && (
+        <div className="card stack banner warn">
+          <strong>Sync conflict</strong>
+          <span className="muted">Cloud revision {conflict.revision} differs. Prefer cloud (phone) unless you edited only on web.</span>
           <div className="row">
             <button
               className="btn btn-primary"
@@ -348,110 +401,200 @@ function Dashboard({ user, onLogout }: { user: User; onLogout: () => void }) {
             >
               Keep cloud
             </button>
-            <button
-              className="btn btn-danger"
-              disabled={busy}
-              onClick={() => syncNow(true)}
-            >
+            <button className="btn btn-danger" disabled={busy} onClick={() => syncNow(true)}>
               Keep this browser
             </button>
           </div>
         </div>
       )}
 
-      <div className="stats">
-        <div className="card stat">
-          <h3>Balance</h3>
-          <strong>{money(totals.balance)}</strong>
-        </div>
-        <div className="card stat">
-          <h3>Income</h3>
-          <strong className="amount income">{money(totals.income)}</strong>
-        </div>
-        <div className="card stat">
-          <h3>Expense</h3>
-          <strong className="amount expense">{money(totals.expense)}</strong>
-        </div>
-      </div>
+      {tab === 'home' && (
+        <div className="stack">
+          <div className="hero-balance">
+            <div className="label">Total balance</div>
+            <div className="value">{money(t.balance)}</div>
+            <div className="sub">Spent today {money(t.today)}</div>
+          </div>
 
-      <div className="card stack">
-        <div className="row">
-          <strong className="grow">Add transaction</strong>
-          {!accounts.length && (
-            <button className="btn btn-ghost" type="button" onClick={ensureAccount}>
-              Create Cash account
+          <div className="stats">
+            <div className="card stat">
+              <h3>Income</h3>
+              <strong className="amount income">{money(t.income)}</strong>
+            </div>
+            <div className="card stat">
+              <h3>Expense</h3>
+              <strong className="amount expense">{money(t.expense)}</strong>
+            </div>
+            <div className="card stat">
+              <h3>Accounts</h3>
+              <strong>{accounts.length}</strong>
+            </div>
+          </div>
+
+          <div className="quick">
+            <button type="button" onClick={() => openAdd('expense')}>
+              <span className="bubble" style={{ background: 'rgba(229,103,127,0.16)', color: 'var(--expense)' }}>
+                −
+              </span>
+              Expense
             </button>
-          )}
-        </div>
-        <form className="stack" onSubmit={addTxn}>
-          <div className="row">
-            <label className="field grow">
-              Type
-              <select value={type} onChange={(e) => setType(e.target.value as 'expense' | 'income')}>
-                <option value="expense">Expense</option>
-                <option value="income">Income</option>
-              </select>
-            </label>
-            <label className="field grow">
-              Amount
-              <input
-                inputMode="decimal"
-                required
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-                placeholder="500"
-              />
-            </label>
+            <button type="button" onClick={() => openAdd('income')}>
+              <span className="bubble" style={{ background: 'rgba(52,184,146,0.16)', color: 'var(--income)' }}>
+                +
+              </span>
+              Income
+            </button>
+            <button type="button" onClick={() => setTab('accounts')}>
+              <span className="bubble" style={{ background: 'rgba(142,139,234,0.16)', color: 'var(--indigo)' }}>
+                ₹
+              </span>
+              Accounts
+            </button>
           </div>
-          <div className="row">
-            <label className="field grow">
-              Account
-              <select
-                value={accountId}
-                onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : '')}
-              >
-                <option value="">None</option>
-                {accounts.map((a) => (
-                  <option key={String(a.id)} value={Number(a.id)}>
-                    {String(a.name)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="field grow">
-              Note
-              <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" />
-            </label>
-          </div>
-          <button className="btn btn-primary" type="submit" disabled={!accounts.length}>
-            Save & sync
-          </button>
-        </form>
-      </div>
 
-      <div className="card">
-        <strong>Recent activity</strong>
-        <div style={{ marginTop: 8 }}>
-          {!transactions.length && <p className="muted">No transactions yet. Add one above or sync from the app.</p>}
-          {transactions.map((t) => (
-            <div className="txn" key={String(t.id)}>
+          {!!accounts.length && (
+            <>
+              <div className="section-title">
+                <h2>Accounts</h2>
+                <button type="button" onClick={() => setTab('accounts')}>
+                  See all
+                </button>
+              </div>
+              <div className="account-rail">
+                {accounts.map((a, i) => (
+                  <div
+                    key={String(a.id)}
+                    className="account-card"
+                    style={{ background: ACCOUNT_GRADIENTS[Number(a.color_index || i) % ACCOUNT_GRADIENTS.length] }}
+                  >
+                    <div>
+                      <div className="name">{String(a.name)}</div>
+                      <div className="meta">{String(a.type || 'account')}</div>
+                    </div>
+                    <div className="bal">{money(Number(a.balance) || 0)}</div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div className="card">
+            <div className="section-title">
+              <h2>Recent activity</h2>
+              <button type="button" onClick={() => setTab('activity')}>
+                See all
+              </button>
+            </div>
+            {!recent.length && (
+              <p className="muted">No transactions here yet. Sync from the FinUp app to load your full history.</p>
+            )}
+            {recent.map((row) => (
+              <TxnRow key={String(row.id)} t={row} tables={tables} />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'activity' && (
+        <div className="stack">
+          <div className="section-title">
+            <h2>Activity</h2>
+            <span className="muted">{allTxns.length} items</span>
+          </div>
+          <div className="filters">
+            {(['all', 'expense', 'income'] as TxnFilter[]).map((f) => (
+              <button key={f} type="button" className={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>
+                {f[0].toUpperCase() + f.slice(1)}
+              </button>
+            ))}
+          </div>
+          <div className="card">
+            {!allTxns.length && <p className="muted">Nothing to show. Sync from your phone.</p>}
+            {allTxns.map((row) => (
+              <TxnRow key={String(row.id)} t={row} tables={tables} />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'accounts' && (
+        <div className="stack">
+          <div className="section-title">
+            <h2>Accounts</h2>
+            <span className="muted">{money(t.balance)} total</span>
+          </div>
+          {!accounts.length && <div className="card muted">No accounts yet. Sync from the FinUp app.</div>}
+          {accounts.map((a, i) => (
+            <div
+              key={String(a.id)}
+              className="account-card"
+              style={{ background: ACCOUNT_GRADIENTS[Number(a.color_index || i) % ACCOUNT_GRADIENTS.length] }}
+            >
               <div>
-                <div>{String(t.note || catName(t.category_id))}</div>
-                <div className="muted">
-                  {accName(t.account_id)} ·{' '}
-                  {t.occurred_at
-                    ? new Date(Number(t.occurred_at)).toLocaleString()
-                    : '—'}
+                <div className="name">{String(a.name)}</div>
+                <div className="meta">
+                  {String(a.type || 'account')}
+                  {a.last4 ? ` · ••${a.last4}` : ''}
                 </div>
               </div>
-              <div className={`amount ${t.type === 'income' ? 'income' : 'expense'}`}>
-                {t.type === 'income' ? '+' : '−'}
-                {money(Number(t.amount) || 0)}
-              </div>
+              <div className="bal">{money(Number(a.balance) || 0)}</div>
             </div>
           ))}
+          <div className="card stack">
+            <strong>People / budgets / goals</strong>
+            <div className="muted">
+              People {rowCount(tables, 'people')} · Ledger {rowCount(tables, 'ledger')} · Budgets{' '}
+              {rowCount(tables, 'budgets')} · Goals {rowCount(tables, 'goals')} · Categories{' '}
+              {rowCount(tables, 'categories')}
+            </div>
+          </div>
         </div>
-      </div>
+      )}
+
+      {tab === 'add' && (
+        <div className="card stack">
+          <h2 style={{ margin: 0 }}>Quick add</h2>
+          <p className="muted">Same flow as the FinUp app — saves locally and syncs to cloud.</p>
+          <button className="btn btn-primary" type="button" onClick={() => openAdd('expense')}>
+            Add expense
+          </button>
+          <button className="btn btn-ghost" type="button" onClick={() => openAdd('income')}>
+            Add income
+          </button>
+        </div>
+      )}
+
+      <nav className="nav">
+        {(
+          [
+            ['home', 'Home', '⌂'],
+            ['activity', 'Activity', '☰'],
+            ['add', 'Add', '+'],
+            ['accounts', 'Accounts', '₹'],
+          ] as const
+        ).map(([id, label, ico]) => (
+          <button
+            key={id}
+            type="button"
+            className={tab === id ? 'active' : ''}
+            onClick={() => (id === 'add' ? openAdd('expense') : setTab(id))}
+          >
+            <span className="ico">{ico}</span>
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      <AddSheet
+        open={addOpen}
+        preset={addPreset}
+        onClose={() => setAddOpen(false)}
+        onSaved={() => {
+          setStatus('Saved & synced');
+          refresh();
+          setTab('home');
+        }}
+      />
     </div>
   );
 }
@@ -468,8 +611,10 @@ export default function App() {
     }
     void api
       .me(token)
-      .then((res) => {
+      .then(async (res) => {
         setSession(token, res.user);
+        setRevision(res.sync.revision);
+        await pullOnly();
         setUser(res.user);
       })
       .catch((err) => {
@@ -489,9 +634,7 @@ export default function App() {
     );
   }
 
-  if (!user) {
-    return <AuthScreen onAuthed={setUser} />;
-  }
+  if (!user) return <AuthScreen onAuthed={setUser} />;
 
   return (
     <Dashboard

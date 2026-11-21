@@ -1,4 +1,5 @@
 import { api, ApiError, API_URL, type FinupTables, type SyncPayload } from './api';
+import { dataWeight } from './data';
 import {
   clearDirty,
   getClientId,
@@ -26,11 +27,23 @@ export function applyRemoteTables(payload: SyncPayload) {
   setLastSync(new Date().toISOString());
 }
 
+/** Always pull cloud snapshot into local storage (does not push). */
+export async function pullOnly(): Promise<SyncResult> {
+  const token = getToken();
+  if (!token) return { ok: false, error: 'Not signed in' };
+  try {
+    const remote = await api.pull(token);
+    applyRemoteTables(remote);
+    return { ok: true, revision: remote.revision, pulled: true, pushed: false };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Pull failed' };
+  }
+}
+
 /**
- * Two-way sync:
- * - dirty → push (baseRevision); 409 returns cloud payload for UI resolve
- * - clean → pull if remote revision differs
- * - force → overwrite cloud with local tables
+ * Two-way sync with safety:
+ * - Prefer pull when local is empty/sparse vs richer cloud
+ * - Never silently push empty local over non-empty cloud unless force
  */
 export async function runSync(opts: { force?: boolean } = {}): Promise<SyncResult> {
   if (syncInFlight) return syncInFlight;
@@ -48,9 +61,44 @@ async function doSync(opts: { force?: boolean }): Promise<SyncResult> {
   let revision = getRevision();
   let pulled = false;
   let pushed = false;
+  const local = getTables();
+  const localWeight = dataWeight(local);
 
   try {
+    // Always refresh from cloud first when local is empty or not dirty.
+    if (!opts.force && (!isDirty() || localWeight === 0)) {
+      const remote = await api.pull(token);
+      const remoteWeight = dataWeight(remote.tables || {});
+      if (remote.revision !== revision || remoteWeight > localWeight) {
+        applyRemoteTables(remote);
+        pulled = true;
+        revision = remote.revision;
+      } else {
+        setLastSync(new Date().toISOString());
+      }
+      if (!isDirty()) {
+        return { ok: true, revision, pulled, pushed };
+      }
+    }
+
     if (opts.force || isDirty()) {
+      // Guard: don't overwrite richer cloud with sparse browser unless forced.
+      if (!opts.force) {
+        const remote = await api.pull(token);
+        const remoteWeight = dataWeight(remote.tables || {});
+        if (remoteWeight > localWeight * 2 && remoteWeight >= 10) {
+          applyRemoteTables(remote);
+          return {
+            ok: true,
+            revision: remote.revision,
+            pulled: true,
+            pushed: false,
+          };
+        }
+        revision = remote.revision;
+        setRevision(revision);
+      }
+
       try {
         const res = await api.push(token, {
           baseRevision: revision,
@@ -78,15 +126,6 @@ async function doSync(opts: { force?: boolean }): Promise<SyncResult> {
         }
         throw err;
       }
-    } else {
-      const remote = await api.pull(token);
-      if (remote.revision !== revision) {
-        applyRemoteTables(remote);
-        pulled = true;
-        revision = remote.revision;
-      } else {
-        setLastSync(new Date().toISOString());
-      }
     }
 
     return { ok: true, revision, pulled, pushed };
@@ -96,7 +135,6 @@ async function doSync(opts: { force?: boolean }): Promise<SyncResult> {
   }
 }
 
-/** Overwrite cloud with the given local tables (explicit LWW). */
 export async function forcePushLocal(tables?: FinupTables): Promise<SyncResult> {
   if (tables) setTables(tables, { dirty: true });
   return runSync({ force: true });
@@ -113,7 +151,7 @@ export function connectRealtime(onUpdate: () => void) {
   });
   socket.on('sync:updated', (payload: { clientId?: string }) => {
     if (payload?.clientId && payload.clientId === getClientId()) return;
-    void runSync().then(() => onUpdate());
+    void pullOnly().then(() => onUpdate());
   });
   return () => disconnectRealtime();
 }
