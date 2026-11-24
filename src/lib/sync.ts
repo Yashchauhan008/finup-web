@@ -1,164 +1,171 @@
-import { api, ApiError, API_URL, type FinupTables, type SyncPayload } from './api';
-import { dataWeight } from './data';
-import {
-  clearDirty,
-  getClientId,
-  getRevision,
-  getTables,
-  getToken,
-  isDirty,
-  setLastSync,
-  setRevision,
-  setTables,
-} from './storage';
 import { io, type Socket } from 'socket.io-client';
-
-export type SyncResult =
-  | { ok: true; revision: number; pulled: boolean; pushed: boolean }
-  | { ok: false; error: string; conflict?: SyncPayload };
-
-let socket: Socket | null = null;
-let syncInFlight: Promise<SyncResult> | null = null;
-
-export function applyRemoteTables(payload: SyncPayload) {
-  setTables(payload.tables || {}, { dirty: false });
-  setRevision(payload.revision);
-  clearDirty();
-  setLastSync(new Date().toISOString());
-}
-
-/** Always pull cloud snapshot into local storage (does not push). */
-export async function pullOnly(): Promise<SyncResult> {
-  const token = getToken();
-  if (!token) return { ok: false, error: 'Not signed in' };
-  try {
-    const remote = await api.pull(token);
-    applyRemoteTables(remote);
-    return { ok: true, revision: remote.revision, pulled: true, pushed: false };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Pull failed' };
-  }
-}
+import { api, ApiError, API_URL, isTransient, setUnauthorizedHandler, type SyncPayload } from './api';
+import {
+  addOp,
+  adoptCloud,
+  endSession,
+  getClientId,
+  getState,
+  markPushed,
+  setState,
+  touchLastSync,
+} from './store';
+import type { Op } from './ops';
+import { normalizeTables } from './ops';
 
 /**
- * Two-way sync with safety:
- * - Prefer pull when local is empty/sparse vs richer cloud
- * - Never silently push empty local over non-empty cloud unless force
+ * Two-way sync.
+ *
+ *  - Nothing pending  → cheap `/sync/me` revision check, pull only if the cloud moved.
+ *  - Edits pending    → push `replay(base, ops)` against our base revision.
+ *                       A 409 hands back the newer cloud snapshot; we make it the
+ *                       new base, replay the same ops on top and push again.
+ *
+ * There is no "which side wins" prompt: edits are replayed, not overwritten.
  */
-export async function runSync(opts: { force?: boolean } = {}): Promise<SyncResult> {
-  if (syncInFlight) return syncInFlight;
-  syncInFlight = doSync(opts).finally(() => {
-    syncInFlight = null;
-  });
-  return syncInFlight;
+
+const MAX_ATTEMPTS = 5;
+let running: Promise<void> | null = null;
+let again = false;
+
+function errMessage(err: unknown) {
+  return err instanceof Error ? err.message : 'Sync failed';
 }
 
-async function doSync(opts: { force?: boolean }): Promise<SyncResult> {
-  const token = getToken();
-  if (!token) return { ok: false, error: 'Not signed in' };
+async function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+  // Guards against two open tabs pushing at once.
+  const locks = (navigator as Navigator & { locks?: LockManager }).locks;
+  return locks ? locks.request('finup-sync', fn) : fn();
+}
 
-  const clientId = getClientId();
-  let revision = getRevision();
-  let pulled = false;
-  let pushed = false;
-  const local = getTables();
-  const localWeight = dataWeight(local);
-
-  try {
-    // Always refresh from cloud first when local is empty or not dirty.
-    if (!opts.force && (!isDirty() || localWeight === 0)) {
-      const remote = await api.pull(token);
-      const remoteWeight = dataWeight(remote.tables || {});
-      if (remote.revision !== revision || remoteWeight > localWeight) {
-        applyRemoteTables(remote);
-        pulled = true;
-        revision = remote.revision;
-      } else {
-        setLastSync(new Date().toISOString());
-      }
-      if (!isDirty()) {
-        return { ok: true, revision, pulled, pushed };
-      }
-    }
-
-    if (opts.force || isDirty()) {
-      // Guard: don't overwrite richer cloud with sparse browser unless forced.
-      if (!opts.force) {
-        const remote = await api.pull(token);
-        const remoteWeight = dataWeight(remote.tables || {});
-        if (remoteWeight > localWeight * 2 && remoteWeight >= 10) {
-          applyRemoteTables(remote);
-          return {
-            ok: true,
-            revision: remote.revision,
-            pulled: true,
-            pushed: false,
-          };
-        }
-        revision = remote.revision;
-        setRevision(revision);
-      }
-
-      try {
-        const res = await api.push(token, {
-          baseRevision: revision,
-          clientId,
-          tables: getTables(),
-          force: !!opts.force,
-          meta: { source: 'web', exportedAt: new Date().toISOString() },
-        });
-        setRevision(res.revision);
-        clearDirty();
-        setLastSync(new Date().toISOString());
-        revision = res.revision;
-        pushed = true;
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 409) {
-          const body = err.body as { sync?: SyncPayload };
-          if (body?.sync) {
-            return {
-              ok: false,
-              error:
-                'Cloud data changed on another device. Choose Keep cloud or Keep this browser.',
-              conflict: body.sync,
-            };
-          }
-        }
-        throw err;
-      }
-    }
-
-    return { ok: true, revision, pulled, pushed };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Sync failed';
-    return { ok: false, error: message };
+async function pullIfNewer(token: string) {
+  const s = getState();
+  const me = await api.me(token);
+  if (me.sync.revision === s.revision && s.lastSync) {
+    touchLastSync();
+    return;
   }
+  const remote = await api.pull(token);
+  adoptCloud(remote.tables, remote.revision);
 }
 
-export async function forcePushLocal(tables?: FinupTables): Promise<SyncResult> {
-  if (tables) setTables(tables, { dirty: true });
-  return runSync({ force: true });
+async function pushPending(token: string) {
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const s = getState();
+    const count = s.ops.length;
+    if (!count) return;
+    try {
+      const res = await api.push(token, {
+        baseRevision: s.revision,
+        clientId: getClientId(),
+        tables: s.view,
+        meta: { source: 'web', exportedAt: new Date().toISOString() },
+      });
+      markPushed(count, res.revision);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const remote = (err.body as { sync?: SyncPayload } | null)?.sync;
+        if (remote) {
+          // Rebase: cloud becomes the base, our ops replay on top, loop pushes again.
+          setState({ base: normalizeTables(remote.tables), revision: remote.revision }, { persist: true });
+          continue;
+        }
+      }
+      throw err;
+    }
+  }
+  throw new Error('Cloud kept changing while syncing. Will retry shortly.');
 }
 
-export function connectRealtime(onUpdate: () => void) {
-  const token = getToken();
-  if (!token) return () => undefined;
+async function cycle() {
+  do {
+    again = false;
+    const { token } = getState();
+    if (!token) return;
+    setState({ status: 'syncing', error: null });
+    try {
+      await runExclusive(async () => {
+        if (getState().ops.length) await pushPending(token);
+        else await pullIfNewer(token);
+      });
+      setState({ status: 'idle', error: null });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return; // handled by unauthorized handler
+      setState({ status: isTransient(err) ? 'offline' : 'error', error: errMessage(err) });
+      return;
+    }
+  } while (again || getState().ops.length > 0);
+}
 
-  disconnectRealtime();
-  socket = io(API_URL, {
-    transports: ['websocket'],
-    auth: { token: `Bearer ${token}` },
+/** Sync now. Concurrent calls coalesce into one extra pass. */
+export function syncNow(): Promise<void> {
+  if (running) {
+    again = true;
+    return running;
+  }
+  running = cycle().finally(() => {
+    running = null;
   });
-  socket.on('sync:updated', (payload: { clientId?: string }) => {
-    if (payload?.clientId && payload.clientId === getClientId()) return;
-    void pullOnly().then(() => onUpdate());
-  });
-  return () => disconnectRealtime();
+  return running;
 }
 
-export function disconnectRealtime() {
-  if (socket) {
-    socket.disconnect();
+let debounce: ReturnType<typeof setTimeout> | undefined;
+
+/** Record an edit locally (instant UI) and push shortly after. */
+export function commit(op: Op) {
+  addOp(op);
+  clearTimeout(debounce);
+  debounce = setTimeout(() => void syncNow(), 600);
+}
+
+/* ---------- background triggers ---------- */
+
+let socket: Socket | null = null;
+
+export function startBackgroundSync(): () => void {
+  setUnauthorizedHandler(() => {
+    stop();
+    endSession();
+  });
+
+  const token = getState().token;
+  if (token) {
+    socket = io(API_URL, {
+      transports: ['websocket'],
+      auth: { token: `Bearer ${token}` },
+      reconnectionDelayMax: 15_000,
+    });
+    socket.on('sync:updated', (p: { clientId?: string }) => {
+      if (p?.clientId && p.clientId === getClientId()) return;
+      void syncNow();
+    });
+    // After a drop we may have missed events.
+    socket.io.on('reconnect', () => void syncNow());
+    socket.on('connect_error', () => {
+      /* polling + online events cover us; avoid noisy UI */
+    });
+  }
+
+  const onOnline = () => void syncNow();
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') void syncNow();
+  };
+  window.addEventListener('online', onOnline);
+  document.addEventListener('visibilitychange', onVisible);
+  const poll = setInterval(() => {
+    if (document.visibilityState === 'visible') void syncNow();
+  }, 60_000);
+
+  void syncNow();
+
+  function stop() {
+    clearTimeout(debounce);
+    clearInterval(poll);
+    window.removeEventListener('online', onOnline);
+    document.removeEventListener('visibilitychange', onVisible);
+    socket?.disconnect();
     socket = null;
+    setUnauthorizedHandler(null);
   }
+  return stop;
 }
