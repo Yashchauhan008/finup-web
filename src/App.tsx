@@ -98,9 +98,9 @@ function Shell() {
   const openEdit = (t: Row) => setDialog({ open: true, editing: t });
   const label = ROUTES.find((r) => r.id === route)!.label;
 
-  const nav = (cls: string) => (
+  const nav = (cls: string, items: ReadonlyArray<(typeof ROUTES)[number]> = ROUTES) => (
     <nav className={cls} aria-label="Main">
-      {ROUTES.map((r) => (
+      {items.map((r) => (
         <a key={r.id} href={`#/${r.id}`} aria-current={route === r.id ? 'page' : undefined} className="nav-link">
           <Icon name={r.icon} />
           <span>{r.label}</span>
@@ -114,8 +114,11 @@ function Shell() {
       <a className="skip" href="#main">Skip to content</a>
       <aside className="sidebar">
         <div className="brand"><Logo /><span className="display">FinUp</span></div>
-        {nav('side-nav')}
-        <div className="side-foot muted small">{s.user?.email}</div>
+        {nav('side-nav', ROUTES.filter((r) => r.id !== 'settings'))}
+        <div className="side-foot">
+          {nav('side-nav', ROUTES.filter((r) => r.id === 'settings'))}
+          <div className="muted small">{s.user?.email}</div>
+        </div>
       </aside>
 
       <div className="content">

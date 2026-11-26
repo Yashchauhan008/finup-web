@@ -1,5 +1,5 @@
 import { io, type Socket } from 'socket.io-client';
-import { api, ApiError, API_URL, isTransient, setUnauthorizedHandler, type SyncPayload } from './api';
+import { api, ApiError, API_URL, isTransient, setUnauthorizedHandler, type FinupTables, type SyncPayload } from './api';
 import {
   addOp,
   adoptCloud,
@@ -7,6 +7,7 @@ import {
   getClientId,
   getState,
   markPushed,
+  replaceAllData,
   setState,
   touchLastSync,
 } from './store';
@@ -168,4 +169,26 @@ export function startBackgroundSync(): () => void {
     setUnauthorizedHandler(null);
   }
   return stop;
+}
+
+/** Make an imported backup the cloud copy too (explicit overwrite). */
+export async function importBackup(tables: FinupTables): Promise<void> {
+  const token = getState().token;
+  if (!token) throw new Error('Not signed in.');
+  replaceAllData(tables);
+  setState({ status: 'syncing', error: null });
+  try {
+    const res = await api.push(token, {
+      baseRevision: getState().revision,
+      clientId: getClientId(),
+      tables: getState().view,
+      meta: { source: 'web-import', exportedAt: new Date().toISOString() },
+      force: true,
+    });
+    adoptCloud(getState().view, res.revision);
+    setState({ status: 'idle', error: null });
+  } catch (err) {
+    setState({ status: isTransient(err) ? 'offline' : 'error', error: errMessage(err) });
+    throw err;
+  }
 }

@@ -196,3 +196,8 @@ if (typeof window !== 'undefined') {
     }
   });
 }
+
+/** Replace everything (base + pending edits) with an imported backup. */
+export function replaceAllData(tables: FinupTables) {
+  setState({ base: normalizeTables(tables), ops: [] }, { persist: true });
+}
